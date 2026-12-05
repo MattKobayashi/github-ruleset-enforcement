@@ -12,8 +12,13 @@ jobs:
       # https://github.com/astral-sh/setup-uv
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # Run unit tests
+      - name: Run unit tests
+        run: uv run python -m unittest -v tests/test_main.py
       # Execute the enforcement script (dry-run)
       - name: Execute enforcement script (dry-run)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_ENFORCE_PAT }}
         run: |
           uv run main.py \
             --debug \
@@ -21,7 +26,6 @@ jobs:
             --exclude-required-check Analyze \
             --exclude-required-check dependency-review \
             --exclude-required-check "Create Draft Release" \
-            --token ${{ secrets.GH_ENFORCE_PAT }} \
             --user MattKobayashi
 name: Test
 on:

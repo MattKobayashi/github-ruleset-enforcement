@@ -14,13 +14,14 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # Execute the enforcement script
       - name: Execute enforcement script
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_ENFORCE_PAT }}
         run: |
           uv run main.py \
             --debug \
             --exclude-required-check Analyze \
             --exclude-required-check dependency-review \
             --exclude-required-check "Create Draft Release" \
-            --token ${{ secrets.GH_ENFORCE_PAT }} \
             --user MattKobayashi
 name: Enforce Repository Rulesets
 on:

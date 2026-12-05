@@ -12,13 +12,16 @@ import logging
 import os
 import re
 from collections import Counter
-from difflib import unified_diff
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from difflib import unified_diff
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import yaml
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 class GitHubWorkflowLoader(yaml.SafeLoader):
@@ -103,13 +106,13 @@ def rulesets_are_equal(existing: dict, new_payload: dict) -> bool:
     normalized_existing = _normalize_for_comparison(existing_filtered)
     normalized_new = _normalize_for_comparison(new_payload)
     are_equal = normalized_existing == normalized_new
-    if not are_equal:
+    if not are_equal and logger.isEnabledFor(logging.DEBUG):
         logger.debug(
             "Ruleset comparison - existing keys: %s, new keys: %s",
             sorted(existing_filtered.keys()),
             sorted(new_payload.keys()),
         )
-        for key in set(existing_filtered.keys()) | set(new_payload.keys()):
+        for key in sorted(set(existing_filtered.keys()) | set(new_payload.keys())):
             existing_val = existing_filtered.get(key)
             new_val = new_payload.get(key)
             if _normalize_for_comparison(existing_val) != _normalize_for_comparison(
@@ -135,8 +138,12 @@ def format_ruleset_diff(existing: dict | None, new_payload: dict) -> str:
             if key not in READ_ONLY_RULESET_FIELDS
         }
 
-    existing_text = json.dumps(existing_payload, indent=2, sort_keys=True).splitlines()
-    new_text = json.dumps(new_payload, indent=2, sort_keys=True).splitlines()
+    normalized_existing = _normalize_for_comparison(existing_payload)
+    normalized_new = _normalize_for_comparison(new_payload)
+    existing_text = json.dumps(
+        normalized_existing, indent=2, sort_keys=True
+    ).splitlines()
+    new_text = json.dumps(normalized_new, indent=2, sort_keys=True).splitlines()
     return "\n".join(
         unified_diff(
             existing_text,
@@ -171,10 +178,22 @@ class GitHubRulesetEnforcer:
     ) -> None:
         self.owner = owner
         self.owner_type = owner_type
+        encoded_owner = quote(owner, safe="")
         self.owner_prefix = (
-            f"/orgs/{owner}" if owner_type == "org" else f"/users/{owner}"
+            f"/orgs/{encoded_owner}"
+            if owner_type == "org"
+            else f"/users/{encoded_owner}"
         )
         self.session = requests.Session()
+        retry = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD", "OPTIONS", "PUT"}),
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {token}",
@@ -189,6 +208,15 @@ class GitHubRulesetEnforcer:
         ] = {}
         self._repository_default_branch_cache: dict[tuple[str, str], str] = {}
         logger.debug("Initialized GitHubRulesetEnforcer for %s '%s'", owner_type, owner)
+
+    def __enter__(self) -> GitHubRulesetEnforcer:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.session.close()
 
     def list_repositories(self) -> list[Repository]:
         logger.debug("Fetching repositories for owner '%s'", self.owner)
@@ -220,7 +248,7 @@ class GitHubRulesetEnforcer:
             "Checking if branch '%s' exists in repository '%s'", branch, repository
         )
         response = self.session.get(
-            f"{GITHUB_API_URL}/repos/{self.owner}/{repository}/branches/{branch}",
+            f"{GITHUB_API_URL}/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/branches/{quote(branch, safe='')}",
             timeout=30,
         )
         if response.status_code == 404:
@@ -235,7 +263,7 @@ class GitHubRulesetEnforcer:
         logger.debug("Listing workflows for repository '%s'", repository)
         return list(
             self._paginate(
-                f"/repos/{self.owner}/{repository}/actions/workflows",
+                f"/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/actions/workflows",
                 params={"per_page": 100},
                 data_key="workflows",
             )
@@ -255,7 +283,7 @@ class GitHubRulesetEnforcer:
             ref,
         )
         response = self.session.get(
-            f"{GITHUB_API_URL}/repos/{owner}/{repository}/contents/{path}",
+            f"{GITHUB_API_URL}/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/contents/{quote(path, safe='/')}",
             params={"ref": ref},
             timeout=30,
         )
@@ -265,12 +293,29 @@ class GitHubRulesetEnforcer:
         if response.status_code >= 400:
             raise GitHubAPIError(response.status_code, self._format_error(response))
         payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+            logger.warning(
+                "Workflow '%s' in '%s/%s' did not return file content",
+                path,
+                owner,
+                repository,
+            )
+            self._workflow_definition_cache[cache_key] = None
+            return None
         content = base64.b64decode(payload["content"]).decode("utf-8")
         try:
             documents = list(yaml.load_all(content, Loader=GitHubWorkflowLoader))
         except yaml.YAMLError as exc:  # pragma: no cover - defensive logging
             raise RuntimeError(f"Failed to parse workflow {path}: {exc}") from exc
         definition = documents[0] if documents else None
+        if definition is not None and not isinstance(definition, dict):
+            logger.warning(
+                "Workflow '%s' in '%s/%s' is not a YAML mapping; skipping",
+                path,
+                owner,
+                repository,
+            )
+            definition = None
         self._workflow_definition_cache[cache_key] = definition
         return definition
 
@@ -286,35 +331,62 @@ class GitHubRulesetEnforcer:
         try:
             workflows = self.list_workflows(repository.name)
         except GitHubAPIError as exc:
-            if exc.status_code == 403:
+            if exc.status_code in {403, 404}:
                 logger.warning(
                     "Skipping workflow inspection for repository '%s': %s",
                     repository.name,
                     exc.detail,
                 )
-                logger.warning(
-                    "Provide a token with the 'actions' scope to collect required status checks."
-                )
+                if exc.status_code == 403:
+                    logger.warning(
+                        "Provide a token with the 'actions' scope to collect required status checks."
+                    )
                 return checks
             raise
         for workflow in workflows:
             if workflow.get("state") != "active":
                 continue
-            definition = self.fetch_workflow_definition(
-                self.owner, repository.name, workflow["path"], branch
-            )
+            workflow_path = workflow.get("path")
+            if not isinstance(workflow_path, str) or not workflow_path:
+                continue
+            try:
+                definition = self.fetch_workflow_definition(
+                    self.owner, repository.name, workflow_path, branch
+                )
+            except GitHubAPIError as exc:
+                if exc.status_code == 403:
+                    logger.warning(
+                        "Skipping workflow '%s' for repository '%s': %s",
+                        workflow_path,
+                        repository.name,
+                        exc.detail,
+                    )
+                    continue
+                raise
             if not definition:
                 continue
             if workflow_targets_branch(definition, branch):
-                checks.update(
-                    self.extract_job_names_for_workflow(
-                        self.owner,
-                        repository.name,
-                        definition,
-                        include_workflow_name=False,
-                        workflow_ref=branch,
+                try:
+                    checks.update(
+                        self.extract_job_names_for_workflow(
+                            self.owner,
+                            repository.name,
+                            definition,
+                            include_workflow_name=False,
+                            workflow_ref=branch,
+                            workflow_path=workflow_path,
+                        )
                     )
-                )
+                except GitHubAPIError as exc:
+                    if exc.status_code == 403:
+                        logger.warning(
+                            "Skipping inaccessible reusable workflow for '%s' (%s): %s",
+                            repository.name,
+                            workflow_path,
+                            exc.detail,
+                        )
+                        continue
+                    raise
         logger.debug(
             "Collected %d required checks for repository '%s'",
             len(checks),
@@ -331,28 +403,41 @@ class GitHubRulesetEnforcer:
         include_workflow_name: bool = True,
         context_prefix: tuple[str, ...] = (),
         workflow_ref: str | None = None,
-        visited_workflows: set[tuple[str, str, str]] | None = None,
+        workflow_path: str | None = None,
+        visited_workflows: set[tuple[str, str, str, str]] | None = None,
     ) -> set[str]:
         visited = set() if visited_workflows is None else visited_workflows
         workflow_label = workflow_name(workflow, "Workflow")
-        workflow_key = (owner, repository, workflow_label)
+        workflow_key = (
+            owner,
+            repository,
+            workflow_path or workflow_label,
+            workflow_ref or "",
+        )
         if workflow_key in visited:
             logger.debug(
                 "Skipping already-visited workflow '%s' in repository '%s/%s'",
-                workflow_label,
+                workflow_path or workflow_label,
                 owner,
                 repository,
             )
             return set()
 
-        visited.add(workflow_key)
+        next_visited = visited | {workflow_key}
         names: set[str] = set()
         jobs = workflow.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            return names
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
 
-            job_name = job.get("name") or job_id
+            raw_job_name = job.get("name")
+            job_name = (
+                str(raw_job_name)
+                if raw_job_name is not None and raw_job_name != ""
+                else str(job_id)
+            )
             if job_name in self.excluded_required_checks:
                 logger.debug(
                     "Skipping job '%s' from required status checks due to exclusion list",
@@ -384,18 +469,22 @@ class GitHubRulesetEnforcer:
                             include_workflow_name=False,
                             context_prefix=reusable_prefix,
                             workflow_ref=reusable_ref,
-                            visited_workflows=visited,
+                            workflow_path=reusable_path,
+                            visited_workflows=next_visited,
                         )
                     )
                 continue
 
             local_reusable_path = local_reusable_workflow_path(job)
             if local_reusable_path:
+                resolved_ref = workflow_ref or self._default_branch_for_repository(
+                    repository
+                )
                 reusable_definition = self.fetch_workflow_definition(
                     owner,
                     repository,
                     local_reusable_path,
-                    workflow_ref or self._default_branch_for_repository(repository),
+                    resolved_ref,
                 )
                 if reusable_definition:
                     names.update(
@@ -405,8 +494,9 @@ class GitHubRulesetEnforcer:
                             reusable_definition,
                             include_workflow_name=False,
                             context_prefix=reusable_prefix,
-                            workflow_ref=workflow_ref,
-                            visited_workflows=visited,
+                            workflow_ref=resolved_ref,
+                            workflow_path=local_reusable_path,
+                            visited_workflows=next_visited,
                         )
                     )
                 continue
@@ -428,7 +518,7 @@ class GitHubRulesetEnforcer:
             return self._repository_default_branch_cache[cache_key]
 
         response = self.session.get(
-            f"{GITHUB_API_URL}/repos/{self.owner}/{repository}",
+            f"{GITHUB_API_URL}/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}",
             timeout=30,
         )
         if response.status_code >= 400:
@@ -439,7 +529,9 @@ class GitHubRulesetEnforcer:
 
     def find_ruleset(self, repository: str, name: str) -> dict | None:
         logger.debug("Searching for ruleset '%s' in repository '%s'", name, repository)
-        endpoint = f"/repos/{self.owner}/{repository}/rulesets"
+        endpoint = (
+            f"/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/rulesets"
+        )
         params = {"per_page": 100, "includes_parents": "false"}
 
         ruleset = next(
@@ -468,7 +560,7 @@ class GitHubRulesetEnforcer:
             "Creating ruleset '%s' in repository '%s'", payload.get("name"), repository
         )
         response = self.session.post(
-            f"{GITHUB_API_URL}/repos/{self.owner}/{repository}/rulesets",
+            f"{GITHUB_API_URL}/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/rulesets",
             json=payload,
             timeout=30,
         )
@@ -483,7 +575,7 @@ class GitHubRulesetEnforcer:
             repository,
         )
         response = self.session.put(
-            f"{GITHUB_API_URL}/repos/{self.owner}/{repository}/rulesets/{ruleset_id}",
+            f"{GITHUB_API_URL}/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/rulesets/{ruleset_id}",
             json=payload,
             timeout=30,
         )
@@ -496,7 +588,7 @@ class GitHubRulesetEnforcer:
             "Fetching ruleset id=%s from repository '%s'", ruleset_id, repository
         )
         response = self.session.get(
-            f"{GITHUB_API_URL}/repos/{self.owner}/{repository}/rulesets/{ruleset_id}",
+            f"{GITHUB_API_URL}/repos/{quote(self.owner, safe='')}/{quote(repository, safe='')}/rulesets/{ruleset_id}",
             timeout=30,
         )
         if response.status_code >= 400:
@@ -633,15 +725,26 @@ def normalize_events(triggers) -> dict:
             return {}
 
 
+def _matches_branch_patterns(patterns: list[str], branch: str) -> bool:
+    matched = False
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            if fnmatch.fnmatch(branch, pattern[1:]):
+                matched = False
+        elif fnmatch.fnmatch(branch, pattern):
+            matched = True
+    return matched
+
+
 def branch_matches(event_config, branch: str) -> bool:
     if not isinstance(event_config, dict):
         return True
     branches = to_list(event_config.get("branches"))
     if branches:
-        return any(fnmatch.fnmatch(branch, pattern) for pattern in branches)
+        return _matches_branch_patterns(branches, branch)
     branches_ignore = to_list(event_config.get("branches-ignore"))
     if branches_ignore:
-        return not any(fnmatch.fnmatch(branch, pattern) for pattern in branches_ignore)
+        return not _matches_branch_patterns(branches_ignore, branch)
     return True
 
 
@@ -687,12 +790,19 @@ def extract_job_contexts(
     context_prefix: tuple[str, ...] = (),
 ) -> set[str]:
     jobs = workflow.get("jobs") or {}
+    if not isinstance(jobs, dict):
+        return set()
     workflow_label = workflow_name(workflow, "Workflow")
     names: set[str] = set()
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             continue
-        job_name = job.get("name") or job_id
+        raw_job_name = job.get("name")
+        job_name = (
+            str(raw_job_name)
+            if raw_job_name is not None and raw_job_name != ""
+            else str(job_id)
+        )
         if job_name in excluded_checks:
             logger.debug(
                 "Skipping job '%s' from required status checks due to exclusion list",
@@ -704,18 +814,27 @@ def extract_job_contexts(
             context_parts.extend([workflow_label, job_name])
         else:
             context_parts.append(job_name)
-        names.add(" / ".join(context_parts))
+        context = " / ".join(context_parts)
+        if context in excluded_checks:
+            logger.debug(
+                "Skipping check '%s' from required status checks due to exclusion list",
+                context,
+            )
+            continue
+        names.add(context)
     return names
 
 
-def to_list(value: Sequence[str] | str | None) -> list[str]:
+def to_list(value: Iterable[str] | str | None) -> list[str]:
     match value:
         case None:
             return []
         case str():
             return [value]
+        case list() | tuple() | set():
+            return [str(item) for item in value]
         case _:
-            return list(value)
+            return []
 
 
 DEFAULT_TEMPLATE_SOURCE = "MattKobayashi/github-ruleset-enforcement"
@@ -739,7 +858,7 @@ def load_all_templates(templates_dir: str) -> tuple[dict, dict[str, dict]]:
 
     Returns a tuple of (default_template, repo_templates) where:
     - default_template: The default template (from default.json or matching DEFAULT_TEMPLATE_SOURCE)
-    - repo_templates: A dict mapping repository names to their templates
+    - repo_templates: A dict mapping lowercase repository names to their templates
     """
     templates_path = Path(templates_dir)
     repo_templates: dict[str, dict] = {}
@@ -748,10 +867,22 @@ def load_all_templates(templates_dir: str) -> tuple[dict, dict[str, dict]]:
     if not templates_path.exists():
         raise FileNotFoundError(f"Templates directory '{templates_dir}' does not exist")
 
-    for template_file in templates_path.glob("*.json"):
+    for template_file in sorted(templates_path.glob("*.json")):
         try:
             template = json.loads(template_file.read_text(encoding="utf-8"))
+            if not isinstance(template, dict):
+                logger.warning(
+                    "Template '%s' must be a JSON object; ignoring",
+                    template_file.name,
+                )
+                continue
             source = template.get("source", "")
+            if not isinstance(source, str):
+                logger.warning(
+                    "Template '%s' has non-string source field; ignoring",
+                    template_file.name,
+                )
+                continue
 
             # Check if this is the default template
             if source == DEFAULT_TEMPLATE_SOURCE:
@@ -770,9 +901,9 @@ def load_all_templates(templates_dir: str) -> tuple[dict, dict[str, dict]]:
                 continue
 
             # Extract repository name from source (format: "owner/repo")
-            if "/" in source:
-                repo_name = source.split("/", 1)[1]
-                repo_templates[repo_name] = template
+            owner_part, sep, repo_name = source.partition("/")
+            if sep == "/" and owner_part and repo_name and "/" not in repo_name:
+                repo_templates[repo_name.lower()] = template
                 logger.debug(
                     "Loaded repository-specific template for '%s' from '%s'",
                     repo_name,
@@ -810,12 +941,13 @@ def get_template_for_repository(
 
     Returns a repository-specific template if one exists, otherwise the default template.
     """
-    if repo_name in repo_templates:
+    repo_key = repo_name.lower()
+    if repo_key in repo_templates:
         logger.debug(
             "Using repository-specific template for '%s'",
             repo_name,
         )
-        return repo_templates[repo_name]
+        return repo_templates[repo_key]
 
     logger.debug(
         "Using default template for '%s'",
@@ -900,12 +1032,6 @@ def ensure_ruleset_enforcement(
         owner,
         target_branch,
     )
-    enforcer = GitHubRulesetEnforcer(
-        owner,
-        owner_type,
-        token,
-        excluded_required_checks=excluded_required_checks,
-    )
 
     # Load all templates (default + repository-specific)
     default_template, repo_templates = load_all_templates(templates_dir)
@@ -913,85 +1039,113 @@ def ensure_ruleset_enforcement(
     summary: Counter = Counter()
     processed_repositories: list[str] = []
     skipped_repositories: list[str] = []
+    failed_repositories: list[str] = []
     changes: list[tuple[str, str]] = []
     skip_set: set[str] = {repo.lower() for repo in (skip_repositories or [])}
-    repositories = enforcer.list_repositories()
-    logger.info("Found %d repositories to evaluate", len(repositories))
-    for repo in repositories:
-        logger.info(
-            "Processing repository '%s' (default branch '%s')",
-            repo.name,
-            repo.default_branch,
-        )
-        if repo.name.lower() in skip_set:
+
+    with GitHubRulesetEnforcer(
+        owner,
+        owner_type,
+        token,
+        excluded_required_checks=excluded_required_checks,
+    ) as enforcer:
+        repositories = enforcer.list_repositories()
+        logger.info("Found %d repositories to evaluate", len(repositories))
+        for repo in repositories:
             logger.info(
-                "Skipping repository '%s': repository listed in --skip-repo",
+                "Processing repository '%s' (default branch '%s')",
                 repo.name,
+                repo.default_branch,
             )
-            skipped_repositories.append(repo.name)
-            continue
-        if repo.archived:
-            logger.info("Skipping repository '%s': repository is archived", repo.name)
-            skipped_repositories.append(repo.name)
-            continue
-        if repo.fork:
-            logger.info("Skipping repository '%s': repository is a fork", repo.name)
-            skipped_repositories.append(repo.name)
-            continue
-        processed_repositories.append(repo.name)
+            if repo.name.lower() in skip_set:
+                logger.info(
+                    "Skipping repository '%s': repository listed in --skip-repo",
+                    repo.name,
+                )
+                skipped_repositories.append(repo.name)
+                continue
+            if repo.archived:
+                logger.info(
+                    "Skipping repository '%s': repository is archived", repo.name
+                )
+                skipped_repositories.append(repo.name)
+                continue
+            if repo.fork:
+                logger.info("Skipping repository '%s': repository is a fork", repo.name)
+                skipped_repositories.append(repo.name)
+                continue
+            processed_repositories.append(repo.name)
 
-        # Get the appropriate template for this repository
-        template = get_template_for_repository(
-            repo.name, repo_templates, default_template
-        )
-        repo_ruleset = copy.deepcopy(template)
-        ensure_repository_condition(repo_ruleset)
+            # Get the appropriate template for this repository
+            is_repo_specific = repo.name.lower() in repo_templates
+            template = get_template_for_repository(
+                repo.name, repo_templates, default_template
+            )
+            repo_ruleset = copy.deepcopy(template)
+            ensure_repository_condition(repo_ruleset)
 
-        # Always collect workflow-based required checks for PR-triggered jobs
-        required_checks: set[str] = set()
-        if enforcer.branch_exists(repo.name, target_branch):
-            required_checks = enforcer.collect_required_checks_for_repository(
-                repo, target_branch
-            )
-            logger.debug(
-                "Repository '%s' required checks from workflows: %s",
-                repo.name,
-                sorted(required_checks),
-            )
-        else:
-            logger.info(
-                "Skipping required check collection: branch '%s' does not exist in repository '%s'",
-                target_branch,
-                repo.name,
-            )
+            try:
+                # Always collect workflow-based required checks for PR-triggered jobs
+                required_checks: set[str] = set()
+                if enforcer.branch_exists(repo.name, target_branch):
+                    required_checks = enforcer.collect_required_checks_for_repository(
+                        repo, target_branch
+                    )
+                    logger.debug(
+                        "Repository '%s' required checks from workflows: %s",
+                        repo.name,
+                        sorted(required_checks),
+                    )
+                else:
+                    logger.info(
+                        "Skipping required check collection: branch '%s' does not exist in repository '%s'",
+                        target_branch,
+                        repo.name,
+                    )
 
-        # For repository-specific templates, merge workflow checks with existing checks
-        if repo.name in repo_templates:
-            # Get existing required_status_checks from the template
-            existing_checks = _extract_existing_status_checks(repo_ruleset)
-            # Combine with workflow-discovered checks
-            all_checks = existing_checks | required_checks
-            logger.debug(
-                "Repository '%s' combined checks (template + workflow): %s",
-                repo.name,
-                sorted(all_checks),
-            )
-            ensure_required_status_rule(repo_ruleset, all_checks)
-        else:
-            ensure_required_status_rule(repo_ruleset, required_checks)
+                # For repository-specific templates, merge workflow checks with existing checks
+                if is_repo_specific:
+                    existing_checks = _extract_existing_status_checks(repo_ruleset)
+                    all_checks = existing_checks | required_checks
+                    logger.debug(
+                        "Repository '%s' combined checks (template + workflow): %s",
+                        repo.name,
+                        sorted(all_checks),
+                    )
+                    ensure_required_status_rule(repo_ruleset, all_checks)
+                else:
+                    ensure_required_status_rule(repo_ruleset, required_checks)
 
-        action = enforcer.upsert_ruleset(
-            repo.name,
-            repo_ruleset,
-            dry_run=dry_run,
-            debug=debug,
-        )
-        summary[action] += 1
-        changes.append((repo.name, action))
+                action = enforcer.upsert_ruleset(
+                    repo.name,
+                    repo_ruleset,
+                    dry_run=dry_run,
+                    debug=debug,
+                )
+            except GitHubAPIError as exc:
+                if exc.status_code == 401:
+                    raise
+                logger.error(
+                    "Failed to enforce ruleset for repository '%s': %s",
+                    repo.name,
+                    exc,
+                )
+                summary["failed"] += 1
+                changes.append((repo.name, "failed"))
+                failed_repositories.append(repo.name)
+                continue
+
+            summary[action] += 1
+            changes.append((repo.name, action))
 
     _print_summary(
         summary, processed_repositories, skipped_repositories, dry_run, changes
     )
+    if failed_repositories:
+        raise RuntimeError(
+            f"Ruleset enforcement failed for {len(failed_repositories)} "
+            f"repositories: {', '.join(sorted(failed_repositories))}"
+        )
 
 
 def _extract_existing_status_checks(ruleset: dict) -> set[str]:
@@ -1009,15 +1163,6 @@ def _extract_existing_status_checks(ruleset: dict) -> set[str]:
                 elif isinstance(check, str):
                     checks.add(check)
     return checks
-
-
-_CHANGE_LABELS: dict[str, str] = {
-    "created": "Created",
-    "updated": "Updated",
-    "unchanged": "Already up-to-date",
-    "dry_run_create": "Would create",
-    "dry_run_update": "Would update",
-}
 
 
 def _print_summary(
@@ -1054,6 +1199,7 @@ def _print_summary(
         "unchanged": "Rulesets already up-to-date",
         "dry_run_create": "Rulesets to create",
         "dry_run_update": "Rulesets to update",
+        "failed": "Rulesets failed",
     }
     for key, label in actions.items():
         if summary.get(key):
@@ -1077,7 +1223,12 @@ def _print_summary(
                     repo for repo, action in actionable if action == key
                 )
                 if repos_for_action:
-                    symbol = "~" if dry_run else "✓"
+                    if key == "failed":
+                        symbol = "!"
+                    elif dry_run:
+                        symbol = "~"
+                    else:
+                        symbol = "✓"
                     logger.info("  %s %s:", symbol, label)
                     for repo in repos_for_action:
                         logger.info("      - %s", repo)
@@ -1088,7 +1239,7 @@ def _print_summary(
     logger.info(border)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Ensure a GitHub ruleset is enforced across an owner account."
     )
@@ -1099,7 +1250,9 @@ def parse_args() -> argparse.Namespace:
         "--user", default=os.environ.get("GITHUB_USER"), help="GitHub user name"
     )
     parser.add_argument(
-        "--token", help="GitHub token with admin:org scope", required=True
+        "--token",
+        default=os.environ.get("GITHUB_TOKEN"),
+        help="GitHub token with admin:org scope (or set GITHUB_TOKEN)",
     )
     parser.add_argument(
         "--templates-dir",
@@ -1143,7 +1296,7 @@ def parse_args() -> argparse.Namespace:
             " specified multiple times)"
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not args.org and not args.user:
         parser.error("--org/--user or corresponding env vars are required")
     if args.org and args.user:
